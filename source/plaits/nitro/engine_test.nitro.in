@@ -1,0 +1,57 @@
+// Test component: one Plaits engine alone (-D ENGINE=<prefix> -D ENGINE_FILE=<file>), for the
+// offline comparison with reference/build/plaits_render --mode engine. The trigger follows the
+// renderer: evaluated at each block's start, high for `gate` seconds every `trigger_every`
+// seconds (0 = unpatched), rising edge and high as separate bits (Voice::Render).
+component plaits_engine_test
+{
+    audio_inport f32 note = 48.0;
+    audio_inport f32 harmonics = 0.5;
+    audio_inport f32 timbre = 0.5;
+    audio_inport f32 morph = 0.5;
+    audio_inport f32 accent = 0.8;
+    audio_inport f32 trigger_every = 0.0;
+    audio_inport f32 gate = 0.01;
+    audio_outport f32<2> out;            // <OUT, AUX>
+
+@TABLE_DECLS@
+@INCLUDE common.nitro.inc@
+@INCLUDE engines/@ENGINE_FILE@@
+
+    i32 runtime_magic = 0;
+    i32 sample_index = 0;
+    bool trig_high = false;
+
+    process
+    {
+        if (runtime_magic != 5066049)
+        {
+            runtime_magic = 5066049;
+            init_tables();
+            rng_init();
+            @ENGINE@_init();
+            @ENGINE@_reset();
+            sample_index = 0;
+            trig_high = false;
+        }
+        if (pos == 0)
+        {
+            i32 trig = 2;   // TRIGGER_UNPATCHED
+            i32 every = cast(trigger_every * 48000.0, i32);
+            if (every > 0)
+            {
+                i32 gate_len = cast(gate * 48000.0, i32);
+                if (gate_len < 1) gate_len = 1;
+                bool now = (sample_index % every) < gate_len;
+                trig = 0;
+                if (now && !trig_high) trig = trig + 1;   // TRIGGER_RISING_EDGE
+                if (now) trig = trig + 4;                 // TRIGGER_HIGH
+                trig_high = now;
+            }
+            @ENGINE@_render(note, timbre, morph, harmonics, accent, trig, block_size);
+        }
+        out = <obuf[pos], abuf[pos]>;
+        pos = pos + 1;
+        sample_index = sample_index + 1;
+        if (pos >= block_size) pos = 0;
+    }
+}

@@ -1,0 +1,142 @@
+// One polyphonic voice of the device: the Plaits virtual analog engine, played by notes.
+// Bitwig runs one instance per voice (is_polyphonic): its note_in gets that voice's notes
+// (from the voice manager, class 350), voice_active tells the voice mixer (class 313) when
+// the voice has finished, as Polarity's FILAR does.
+//
+// Engine: plaits/dsp/engine/virtual_analog_engine.cc (Emilie Gillet, MIT), ported bit-exact.
+// The rest (envelope, velocity, OUT/AUX mix) is this device's, not Plaits' voice: Plaits'
+// own envelope and low-pass gate come later with the voice port.
+component plaits_va_voice
+{
+    event_inport NoteEvent note_in
+    {
+        if (note_in.type == note_in.NOTE_ON)
+        {
+            key = cast(note_in.key, f32);
+            velocity_in = note_in.v;
+            transpose = 0.0;
+            held = true;
+            pending_start = true;
+        }
+        // Pitch bend: Bitwig turns the track's MIDI pitch bend into per-note pitch expressions
+        // (the track's convert_pitch_bend_to_pitch_expressions, scaled by its bend range), as it
+        // does MPE and note-expression pitch: semitones.
+        if (note_in.type == note_in.PARAMETER_TRANSPOSE)
+        {
+            transpose = note_in.v;
+        }
+        if (note_in.type == note_in.NOTE_OFF)
+        {
+            held = false;
+        }
+    }
+
+    // Order must match the device document's nitro_inputs (build_device.py).
+    audio_inport f32 harmonics = 0.5;    // 0..1: detuning of the second oscillator
+    audio_inport f32 timbre = 0.5;       // 0..1: square width and sync
+    audio_inport f32 morph = 0.5;        // 0..1: saw shape
+    audio_inport f32 tune = 0.0;         // semitones
+    audio_inport f32 aux_mix = 0.0;      // 0 = OUT, 1 = AUX
+    audio_inport f32 attack = 0.002;     // seconds
+    audio_inport f32 release = 0.3;      // seconds
+    audio_inport f32 velocity = 0.5;     // 0..1: velocity sensitivity
+    audio_inport f32 level = 0.5;        // 0..1
+    audio_outport f32<2> out_lr;
+    audio_outport f32 voice_active;
+
+@TABLE_DECLS@
+@INCLUDE common.nitro.inc@
+@INCLUDE engines/va.nitro.inc@
+
+    i32 runtime_magic = 0;
+    bool held = false;
+    bool pending_start = false;
+    bool running = false;
+    f32 key = 60.0;
+    f32 transpose = 0.0;    // semitones, from pitch expressions (pitch bend)
+    f32 velocity_in = 1.0;
+    f32 velocity_gain = 1.0;
+    f32 env = 0.0;
+    f32 last_attack = -1.0;
+    f32 last_release = -1.0;
+    f32 attack_coef = 1.0;
+    f32 release_coef = 1.0;
+
+    // One-pole coefficient reaching 1 - 1/e of the way in `seconds`.
+    f32 coef(f32 seconds)
+    {
+        f32 frames = fmax(seconds, 0.0001) * EC.samplerate;
+        return 1.0 - exp(-1.0 / frames);
+    }
+
+    process
+    {
+        if (runtime_magic != 5066050)
+        {
+            runtime_magic = 5066050;
+            init_tables();
+            va_init();
+            va_reset();
+            running = false;
+            env = 0.0;
+            last_attack = -1.0;
+            last_release = -1.0;
+        }
+        if (attack != last_attack)
+        {
+            last_attack = attack;
+            attack_coef = coef(attack * 0.3);   // about 99% of the way after `attack`
+        }
+        if (release != last_release)
+        {
+            last_release = release;
+            release_coef = coef(release * 0.2);   // about -40 dB after `release`
+        }
+
+        if (pending_start)
+        {
+            pending_start = false;
+            if (!running)
+            {
+                // A fresh voice starts from the oscillators' initial state: every note's
+                // attack is the same. A voice taken back while releasing keeps running.
+                va_init();
+                env = 0.0;
+            }
+            running = true;
+            f32 sens = constrain(velocity, 0.0, 1.0);
+            velocity_gain = 1.0 - sens + sens * velocity_in;
+        }
+
+        f32 sample = 0.0;
+        if (running)
+        {
+            if (pos == 0)
+            {
+                va_render(key + transpose + tune, constrain(timbre, 0.0, 1.0), constrain(morph, 0.0, 1.0),
+                          constrain(harmonics, 0.0, 1.0), velocity_in, 2, block_size);
+            }
+            f32 mix = constrain(aux_mix, 0.0, 1.0);
+            f32 osc_out = obuf[pos] + (abuf[pos] - obuf[pos]) * mix;
+            pos = pos + 1;
+            if (pos >= block_size) pos = 0;
+
+            if (held)
+            {
+                env = env + (1.0 - env) * attack_coef;
+            }
+            else
+            {
+                env = env - env * release_coef;
+                if (env < 0.0001)
+                {
+                    env = 0.0;
+                    running = false;
+                }
+            }
+            sample = osc_out * env * velocity_gain * constrain(level, 0.0, 1.0);
+        }
+        out_lr = <sample, sample>;
+        voice_active = running ? 1.0 : 0.0;
+    }
+}

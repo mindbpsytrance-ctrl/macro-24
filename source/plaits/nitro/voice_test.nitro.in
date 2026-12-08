@@ -1,0 +1,63 @@
+// Test component: the whole Plaits voice (nitro/lib/plaits_voice.nitro.inc), for the offline
+// comparison with reference/build/plaits_render --mode voice. As the renderer: the patch's
+// note/harmonics/timbre/morph/engine/decay/lpg, no modulation patched but the trigger (when
+// trigger_every > 0), high for `gate` seconds every `trigger_every` seconds, read per block.
+// Output: the module's 16-bit samples / 32768, <OUT, AUX>.
+component plaits_voice_test
+{
+    audio_inport f32 note = 48.0;
+    audio_inport f32 harmonics = 0.5;
+    audio_inport f32 timbre = 0.5;
+    audio_inport f32 morph = 0.5;
+    audio_inport f32 engine = 8.0;
+    audio_inport f32 decay = 0.5;
+    audio_inport f32 lpg = 0.5;
+    audio_inport f32 trigger_every = 0.0;
+    audio_inport f32 gate = 0.01;
+    audio_inport f32 level_gate = 0.0;     // 1: LEVEL patched too, with the trigger's gate
+    audio_inport f32 raw = 0.0;            // 1: the DAC values before rounding (debugging)
+    audio_outport f32<2> out;
+@TABLE_DECLS@
+@INCLUDE common.nitro.inc@
+@INCLUDE lib/plaits_voice.nitro.inc@
+    i32 runtime_magic = 0;
+    i32 sample_index = 0;
+
+    f32 dac(f32 x)
+    {
+        i32 v = 1 + cast(x, i32);
+        if (v < -32768) v = -32768;
+        if (v > 32767) v = 32767;
+        return cast(v, f32) / 32768.0;
+    }
+
+    process
+    {
+        if (runtime_magic != 5066051)
+        {
+            runtime_magic = 5066051;
+            init_tables();
+            rng_init();
+            pv_init();
+            sample_index = 0;
+        }
+        if (pos == 0)
+        {
+            i32 every = cast(trigger_every * 48000.0, i32);
+            f32 trig = 0.0;
+            if (every > 0)
+            {
+                i32 gate_len = cast(gate * 48000.0, i32);
+                if (gate_len < 1) gate_len = 1;
+                trig = (sample_index % every) < gate_len ? 1.0 : 0.0;
+            }
+            pv_render(note, harmonics, timbre, morph, 0.0, 0.0, 0.0, cast(engine, i32), decay, lpg,
+                      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, trig, level_gate > 0.5 ? trig : 0.0,
+                      false, false, false, every > 0, level_gate > 0.5, -1.0, block_size);
+        }
+        out = raw > 0.5 ? <obuf[pos], abuf[pos]> : <dac(obuf[pos]), dac(abuf[pos])>;
+        pos = pos + 1;
+        sample_index = sample_index + 1;
+        if (pos >= block_size) pos = 0;
+    }
+}

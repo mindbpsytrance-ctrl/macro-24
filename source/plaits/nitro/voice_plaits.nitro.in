@@ -1,0 +1,331 @@
+// One polyphonic voice of the full device: the whole Plaits voice (nitro/lib/plaits_voice:
+// 24 engines, engine selection, decay envelope, low-pass gate, limiter), played by notes.
+// Bitwig runs one instance per voice (is_polyphonic), as Macro VA's voice_va.nitro.in.
+//
+// Plaits (Emilie Gillet, MIT), ported bit-exact. As the module with its TRIGGER input
+// patched: a note is a gate on TRIGGER (high while held), so the decay envelope pings the
+// low-pass gate and, through the FM / TIMBRE / MORPH amounts, modulates frequency, timbre and
+// morph. With Sustain on (the default), the note is also a LEVEL CV: held, it keeps the
+// low-pass gate open; released, the gate closes with DECAY. The rest is this device's: note pitch, pitch bend, velocity, OUT/AUX mix, level, a
+// release fade after note off (some engines never decay on their own, as on the module), and
+// the end of the voice once it is silent.
+component plaits_voice
+{
+    event_inport NoteEvent note_in
+    {
+        if (legato_voice)
+        {
+            // The legato voice (one instance, fed every note): a stack of the keys held, the
+            // last one sounding. The first note of a phrase starts (or re-pings) the voice; a
+            // note played over it only changes the pitch, the gate stays high (no new trigger,
+            // the envelope and low-pass gate carry on); releasing it goes back to the key still
+            // held. Silent while LEGATO is off.
+            if (note_in.type == note_in.NOTE_ON)
+            {
+                if (legato == 1)
+                {
+                    i32 w = 0;
+                    for (i32 j = 0; (j < depth); ++j)
+                    {
+                        if (stack[j] != note_in.key)
+                        {
+                            stack[w] = stack[j];
+                            w = w + 1;
+                        }
+                    }
+                    depth = w;
+                    if (depth < 16)
+                    {
+                        stack[depth] = note_in.key;
+                        depth = depth + 1;
+                    }
+                    key = cast(note_in.key, f32);
+                    glide_span = fabs(key - key_now);   // slides from where it is over GLIDE
+                    if (!held)
+                    {
+                        key_now = key;                  // a new phrase starts on its note
+                        glide_span = 0.0;
+                        velocity_in = note_in.v;
+                        transpose = 0.0;
+                        held = true;
+                        pending_start = true;
+                    }
+                }
+            }
+            if (note_in.type == note_in.PARAMETER_TRANSPOSE)
+            {
+                transpose = note_in.v;
+            }
+            if (note_in.type == note_in.NOTE_OFF)
+            {
+                i32 w = 0;
+                for (i32 j = 0; (j < depth); ++j)
+                {
+                    if (stack[j] != note_in.key)
+                    {
+                        stack[w] = stack[j];
+                        w = w + 1;
+                    }
+                }
+                depth = w;
+                if (depth > 0)
+                {
+                    key = cast(stack[depth - 1], f32);
+                    glide_span = fabs(key - key_now);
+                }
+                else
+                {
+                    held = false;
+                }
+            }
+        }
+        else
+        {
+            // A polyphonic voice: lets the notes pass while LEGATO is on (the legato voice
+            // plays them).
+            if ((note_in.type == note_in.NOTE_ON) && (legato != 1))
+            {
+                key = cast(note_in.key, f32);
+                key_now = key;
+                velocity_in = note_in.v;
+                transpose = 0.0;
+                if (held)
+                {
+                    retrigger = true;   // a new note on a held voice: gate low for a block first
+                }
+                held = true;
+                pending_start = true;
+            }
+            // Pitch bend arrives as per-note pitch expressions, in semitones.
+            if (note_in.type == note_in.PARAMETER_TRANSPOSE)
+            {
+                transpose = note_in.v;
+            }
+            if (note_in.type == note_in.NOTE_OFF)
+            {
+                held = false;
+            }
+        }
+    }
+
+    // Order must match the device document's nitro_inputs (build_device.py).
+    audio_inport f32 model = 8.0;           // 0..23: the engine
+    audio_inport f32 harmonics = 0.5;
+    audio_inport f32 timbre = 0.5;
+    audio_inport f32 morph = 0.5;
+    audio_inport f32 tune = 0.0;            // semitones
+    audio_inport f32 fm_amount = 0.0;       // -1..1: decay envelope -> frequency
+    audio_inport f32 timbre_amount = 0.0;   // -1..1: decay envelope -> timbre
+    audio_inport f32 morph_amount = 0.0;    // -1..1: decay envelope -> morph
+    audio_inport f32 decay = 0.5;           // 0..1
+    audio_inport f32 lpg_colour = 0.5;      // 0..1: VCA to VCF
+    audio_inport f32 aux_mix = 0.0;         // 0 = OUT, 1 = AUX
+    audio_inport f32 velocity = 0.5;        // 0..1: how much velocity sets accent and level
+    audio_inport f32 level = 0.5;           // 0..1
+    audio_inport f32 release = 2.0;
+    audio_inport f32 glide = 0.08;          // seconds: the legato voice's slide from one note to
+                                            // the next (constant time, whatever the interval)         // seconds: fade after note off (about -40 dB)
+    value_inport i32 sustain = 1;           // 1: a held note holds the low-pass gate open (the
+                                            // note is also a LEVEL CV); 0: it pings it, as the
+                                            // module with only TRIGGER patched
+    value_inport i32 legato = 0;            // 1: one voice, notes played over a held one
+                                            // change its pitch without a new trigger
+    // <legato voice> audio_inport f32<2> poly_in;   // (the legato voice: the polyphonic voices' sum, passed on)
+    audio_outport f32<2> out_lr;
+    audio_outport f32 voice_active;
+
+@TABLE_DECLS@
+@INCLUDE common.nitro.inc@
+@INCLUDE lib/plaits_voice.nitro.inc@
+
+    i32 runtime_magic = 0;
+    // The same source builds the polyphonic voice and the legato voice (build_device.py
+    // switches the lines marked <legato voice> on and sets this flag for the latter).
+    bool legato_voice = false;
+    i32[16] stack;
+    i32 depth = 0;
+    bool held = false;
+    bool retrigger = false;
+    bool pending_start = false;
+    bool running = false;
+    f32 key = 60.0;
+    f32 key_now = 60.0;     // the pitch played: slides to `key` (legato glide)
+    f32 glide_span = 0.0;   // semitones the current slide covers
+    f32 transpose = 0.0;
+    f32 velocity_in = 1.0;
+    f32 velocity_gain = 1.0;
+    f32 accent = 0.8;
+    f32 peak = 0.0;
+    i32 quiet_blocks = 0;
+    f32 release_env = 1.0;
+    f32 last_release = -1.0;
+    f32 release_coef = 1.0;
+    // Model changes: the engine playing fades out (4 ms), the voice switches engines in the
+    // silence, the new one fades in (4 ms), so a change never clicks (the voice resets an
+    // engine as it selects it, as the module, which jumps).
+    i32 engine_now = -1;
+    bool fading = false;
+    f32 switch_phase = 1.0;     // 1: full level, 0: silent
+    f32 switch_step = 0.0;
+    // Level match: each model's OUT and AUX brought to about the same loudness (-16 dB RMS
+    // at the default level for a held note, the loudest 200 ms, averaged over C1-C5), never
+    // more than 12 dB up, nor up past a -1 dBFS peak. Measured on this voice offline
+    // (README: Level match).
+    f32[24] trim_out;
+    f32[24] trim_aux;
+
+    void init_trims()
+    {
+        trim_out[0] = 0.880288;   trim_aux[0] = 3.050049;   // -1.1 / +9.7 dB
+        trim_out[1] = 0.617535;   trim_aux[1] = 0.654117;   // -4.2 / -3.7 dB
+        trim_out[2] = 0.717355;   trim_aux[2] = 0.717355;   // -2.9 / -2.9 dB
+        trim_out[3] = 1.108159;   trim_aux[3] = 1.108159;   // +0.9 / +0.9 dB
+        trim_out[4] = 1.095528;   trim_aux[4] = 1.095528;   // +0.8 / +0.8 dB
+        trim_out[5] = 0.830207;   trim_aux[5] = 0.666111;   // -1.6 / -3.5 dB
+        trim_out[6] = 2.319100;   trim_aux[6] = 2.336825;   // +7.3 / +7.4 dB
+        trim_out[7] = 0.684304;   trim_aux[7] = 1.055062;   // -3.3 / +0.5 dB
+        trim_out[8] = 0.800608;   trim_aux[8] = 0.539003;   // -1.9 / -5.4 dB
+        trim_out[9] = 0.919484;   trim_aux[9] = 1.282252;   // -0.7 / +2.2 dB
+        trim_out[10] = 0.724889;   trim_aux[10] = 0.795694;   // -2.8 / -2.0 dB
+        trim_out[11] = 1.105805;   trim_aux[11] = 1.196305;   // +0.9 / +1.6 dB
+        trim_out[12] = 1.365698;   trim_aux[12] = 1.181192;   // +2.7 / +1.4 dB
+        trim_out[13] = 1.650566;   trim_aux[13] = 1.674346;   // +4.4 / +4.5 dB
+        trim_out[14] = 0.824706;   trim_aux[14] = 0.618376;   // -1.7 / -4.2 dB
+        trim_out[15] = 1.628332;   trim_aux[15] = 2.302959;   // +4.2 / +7.2 dB
+        trim_out[16] = 1.145618;   trim_aux[16] = 2.164993;   // +1.2 / +6.7 dB
+        trim_out[17] = 0.989733;   trim_aux[17] = 0.964184;   // -0.1 / -0.3 dB
+        trim_out[18] = 1.000000;   trim_aux[18] = 1.000000;   // +0.0 / +0.0 dB
+        trim_out[19] = 3.981072;   trim_aux[19] = 3.981072;   // +12.0 / +12.0 dB
+        trim_out[20] = 1.000000;   trim_aux[20] = 3.981072;   // +0.0 / +12.0 dB
+        trim_out[21] = 1.988383;   trim_aux[21] = 1.468127;   // +6.0 / +3.3 dB
+        trim_out[22] = 1.904015;   trim_aux[22] = 1.612820;   // +5.6 / +4.2 dB
+        trim_out[23] = 2.486441;   trim_aux[23] = 1.767624;   // +7.9 / +4.9 dB
+    }
+
+    process
+    {
+        if (runtime_magic != 5066052)
+        {
+            runtime_magic = 5066052;
+            init_tables();
+            rng_init();
+            pv_init();
+            init_trims();
+            legato_voice = false;   // <legato voice flag>
+            depth = 0;
+            running = false;
+            pos = 0;
+            last_release = -1.0;
+            engine_now = -1;
+            switch_phase = 1.0;
+            switch_step = 1.0 / (0.004 * EC.samplerate);
+        }
+        if (release != last_release)
+        {
+            last_release = release;
+            // One-pole fall reaching about -40 dB after `release`.
+            release_coef = 1.0 - exp(-1.0 / (fmax(release * 0.2, 0.0001) * EC.samplerate));
+        }
+
+        if (pending_start)
+        {
+            pending_start = false;
+            if (!running)
+            {
+                // A fresh voice starts from the voice's initial state (the engine is set
+                // up on its first block): every note's attack is the same. A voice taken
+                // back while sounding keeps running.
+                pv_init();
+                pos = 0;
+                engine_now = -1;     // a fresh voice starts on the selected model at once
+                switch_phase = 1.0;
+            }
+            running = true;
+            release_env = 1.0;
+            quiet_blocks = 0;
+            peak = 0.0;
+            f32 sens = constrain(velocity, 0.0, 1.0);
+            velocity_gain = 1.0 - sens + sens * velocity_in;
+            accent = 0.8 + (velocity_in - 0.8) * sens;
+        }
+
+        f32 l = 0.0;
+        f32 r = 0.0;
+        if (running)
+        {
+            if (pos == 0)
+            {
+                f32 gate = held && !retrigger ? 1.0 : 0.0;
+                bool sustained = sustain == 1;
+                retrigger = false;
+                i32 engine = cast(constrain(model, 0.0, 23.0) + 0.5, i32);
+                if (engine_now < 0)
+                {
+                    engine_now = engine;
+                }
+                fading = engine != engine_now;
+                if (fading && (switch_phase <= 0.0))
+                {
+                    engine_now = engine;     // silent: switch, then fade in
+                    fading = false;
+                }
+                if (key_now != key)
+                {
+                    // linear in pitch, over GLIDE whatever the interval (1 ms or less: a jump)
+                    f32 step = glide_span * cast(block_size, f32) / (fmax(glide, 0.0001) * EC.samplerate);
+                    if ((glide <= 0.001) || (fabs(key - key_now) <= step))
+                    {
+                        key_now = key;
+                    }
+                    else
+                    {
+                        key_now = key_now + (key > key_now ? step : -step);
+                    }
+                }
+                pv_render(key_now + transpose + tune, constrain(harmonics, 0.0, 1.0), constrain(timbre, 0.0, 1.0),
+                          constrain(morph, 0.0, 1.0), constrain(fm_amount, -1.0, 1.0),
+                          constrain(timbre_amount, -1.0, 1.0), constrain(morph_amount, -1.0, 1.0),
+                          engine_now, constrain(decay, 0.0, 1.0), constrain(lpg_colour, 0.0, 1.0),
+                          0.0, 0.0, 0.0, 0.0, 0.0, 0.0, gate, sustained ? gate : 0.0,
+                          false, false, false, true, sustained, accent, block_size);
+
+                // The end of the voice: released and below -90 dB for 0.3 s.
+                f32 block_peak = 0.0;
+                for (i32 i = 0; (i < block_size); ++i)
+                {
+                    block_peak = fmax(block_peak, fmax(fabs(obuf[i]), fabs(abuf[i])));
+                }
+                if (held || (block_peak * release_env > 1.0))   // 1 LSB of the module's 16-bit DAC
+                {
+                    quiet_blocks = 0;
+                }
+                else
+                {
+                    quiet_blocks = quiet_blocks + 1;
+                }
+            }
+            // The DAC words (inverting gain of -32767) back to +-1.
+            f32 mix = constrain(aux_mix, 0.0, 1.0);
+            f32 o = obuf[pos] * -0.000030517578125 * trim_out[engine_now];   // -1 / 32768
+            f32 a = abuf[pos] * -0.000030517578125 * trim_aux[engine_now];
+            switch_phase = fading ? fmax(switch_phase - switch_step, 0.0) : fmin(switch_phase + switch_step, 1.0);
+            f32 fade = switch_phase * switch_phase * (3.0 - 2.0 * switch_phase);
+            if (!held)
+            {
+                release_env = release_env - release_env * release_coef;
+            }
+            f32 s = (o + (a - o) * mix) * velocity_gain * constrain(level, 0.0, 1.0) * release_env * fade;
+            pos = pos + 1;
+            if (pos >= block_size) pos = 0;
+            l = s;
+            r = s;
+            // (0.3 s: the speech model's words have silent stops, 50 ms cut them short)
+            if ((cast(quiet_blocks * block_size, f32) > 0.3 * EC.samplerate) || (release_env < 0.00003))
+            {
+                running = false;
+            }
+        }
+        out_lr = <l, r>;   // <legato out>
+        voice_active = running ? 1.0 : 0.0;
+    }
+}

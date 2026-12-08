@@ -1,0 +1,10 @@
+build/
+out/
+out_*/
+__pycache__/
+*.pyc
+*.class
+upstream/
+render*/
+!plaits/panel/out/
+!plaits/panel/out_mist/
